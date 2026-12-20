@@ -115,39 +115,64 @@ def _construct_alignment_whitespace(width: int, indent_unit: str) -> str:
         return " " * width
 
 
-def _pos_line(pm: PositionMarker, use_source: bool) -> int:
-    """Return the line number in the chosen coordinate space."""
-    return pm.line_no if use_source else pm.working_line_no
+def _alignment_loc(pm: PositionMarker, use_source: bool) -> tuple[int, int]:
+    """Tab expansion preserves column order and equality within each line."""
+    return pm.source_position() if use_source else pm.working_loc
 
 
-def _pos_col(
-    pm: PositionMarker,
-    use_source: bool,
-    tab_space_size: int = 4,
-    indent_unit: str = "space",
-) -> int:
-    """Return the column (position) in the chosen coordinate space.
+# Each respace sees a new working tree. Cache its columns separately for the
+# source and rendered coordinate spaces, sharing them across alignment groups.
+VisualColumnCache = dict[bool, dict[int, int]]
 
-    Args:
-        pm: Position marker to get column from.
-        use_source: If True, use source position; if False, use working position.
-        tab_space_size: Number of spaces per tab stop
-            (used for visual column calculation).
-        indent_unit: The indent unit ('tab' or 'space') to determine if
-            visual columns needed.
 
-    Returns:
-        Column position in the chosen coordinate space.
+def _visual_columns(
+    root: BaseSegment, use_source: bool, tab_width: int
+) -> dict[int, int]:
+    """Measure the working text once, including earlier fixes on each line.
+
+    We need the end of each code token and the start of each whitespace.
+    In source space, retain template spelling and measure each source span
+    only once, even when it renders several tokens or a loop repeats it.
     """
-    if use_source and indent_unit == "tab":
-        return pm.source_visual_column(tab_space_size)
-    if use_source:
-        return pm.line_pos
-    # For working positions with tabs, use visual columns;
-    # otherwise use character positions
-    if indent_unit == "tab":
-        return pm.working_visual_column(tab_space_size)
-    return pm.working_line_pos
+    columns: dict[int, int] = {}
+    source_ends: dict[int, int] = {}
+    col = source_stop = 0
+    for idx, seg in enumerate(root.raw_segments):
+        raw = seg.raw
+        before = col
+        pm = seg.pos_marker if use_source else None
+        if pm:
+            start, stop = pm.source_slice.start, pm.source_slice.stop
+            if start < source_stop and stop <= source_stop:
+                columns[id(seg)] = source_ends.get(stop if seg.is_code else start, col)
+                continue
+            # A placeholder can precede the token containing it (a{#...#}b).
+            # The gap covered by that token is source text, not a deletion.
+            if not raw and start > source_stop:
+                for i in range(idx + 1, len(root.raw_segments)):
+                    token = root.raw_segments[i]
+                    if token.raw and token.pos_marker:
+                        start = min(start, token.pos_marker.source_slice.start)
+                        break
+            if not raw or not pm.is_literal():
+                raw = pm.templated_file.source_str[max(start, source_stop) : stop]
+
+        for char in raw:
+            if char == "\n":
+                col = 0
+            elif char == "\t":
+                col += tab_width - col % tab_width
+            else:
+                col += 1
+
+        # An insertion advances the column without moving the original
+        # boundary shared with the preceding token.
+        if pm:
+            source_stop = pm.source_slice.stop
+            if source_stop > pm.source_slice.start:
+                source_ends[source_stop] = col
+        columns[id(seg)] = col if seg.is_code else before
+    return columns
 
 
 def _has_templated_content(
@@ -175,24 +200,17 @@ def _has_templated_content(
 def _group_siblings_by_line(
     siblings: list[BaseSegment],
     use_source: bool,
-    tab_space_size: int = 4,
-    indent_unit: str = "space",
 ) -> dict[int, list[BaseSegment]]:
     """Group sibling segments by line and sort by column within each line."""
     grouped: dict[int, list[BaseSegment]] = defaultdict(list)
     for sibling in siblings:
         _pos = sibling.pos_marker
         assert _pos
-        grouped[_pos_line(_pos, use_source)].append(sibling)
+        grouped[_alignment_loc(_pos, use_source)[0]].append(sibling)
     # Sort each line's segments by column position in the chosen coordinate space
     for line_siblings in grouped.values():
         line_siblings.sort(
-            key=lambda s: _pos_col(
-                cast(PositionMarker, s.pos_marker),
-                use_source,
-                tab_space_size,
-                indent_unit,
-            )
+            key=lambda s: _alignment_loc(cast(PositionMarker, s.pos_marker), use_source)
         )
     return grouped
 
@@ -466,8 +484,10 @@ def _determine_aligned_inline_spacing(
     align_space: Optional[str],
     indent_unit: str = "space",
     tab_space_size: int = 4,
+    align_indent: bool = False,
+    visual_cache: Optional[VisualColumnCache] = None,
 ) -> str:
-    """Work out spacing for instance of an `align` constraint.
+    """Work out spacing for an alignment constraint.
 
     Args:
         root_segment: The root segment to search within.
@@ -479,7 +499,9 @@ def _determine_aligned_inline_spacing(
         align_scope: Further scope limitation (e.g., 'bracketed').
         align_space: Coordinate space override ('source', 'templated', or None).
         indent_unit: The indent unit to use ('tab', 'space', or a space string).
-        tab_space_size: The number of spaces per tab (used when indent_unit='tab').
+        tab_space_size: The number of spaces per tab stop.
+        align_indent: Align to tab stops even when padding with spaces.
+        visual_cache: Visual columns shared across this respace pass.
 
     Returns:
         A string of whitespace (tabs or spaces) to achieve proper alignment.
@@ -526,14 +548,17 @@ def _determine_aligned_inline_spacing(
         "source" if use_source_positions else "templated",
     )
 
-    # Group siblings by line using the chosen coordinate space
-    siblings_by_line = _group_siblings_by_line(
-        siblings, use_source_positions, tab_space_size, indent_unit
+    # Measure tab stops in visual columns regardless of the padding character.
+    tab_width = (
+        tab_space_size
+        if (indent_unit == "tab" or align_indent) and tab_space_size > 0
+        else None
     )
+    siblings_by_line = _group_siblings_by_line(siblings, use_source_positions)
 
     # Identify the alignment column index for the current line
-    current_line_key = _pos_line(next_pos, use_source_positions)
-    current_line_segments = siblings_by_line.get(current_line_key, [])
+    next_loc = _alignment_loc(next_pos, use_source_positions)
+    current_line_segments = siblings_by_line.get(next_loc[0], [])
 
     # Handle edge case where no segments are found on the current line
     # This is defensive: in practice siblings should exist on the line, but this
@@ -548,15 +573,10 @@ def _determine_aligned_inline_spacing(
         (
             idx
             for idx, segment in enumerate(current_line_segments)
-            if (
-                _pos_col(
-                    cast(PositionMarker, segment.pos_marker),
-                    use_source_positions,
-                    tab_space_size,
-                    indent_unit,
-                )
-                == _pos_col(next_pos, use_source_positions, tab_space_size, indent_unit)
+            if _alignment_loc(
+                cast(PositionMarker, segment.pos_marker), use_source_positions
             )
+            == next_loc
         ),
         None,  # Default value if no match found
     )
@@ -590,6 +610,28 @@ def _determine_aligned_inline_spacing(
         )
         return desired_space
 
+    columns = None
+    if tab_width:
+        if visual_cache is None:
+            visual_cache = {}
+        if use_source_positions not in visual_cache:
+            visual_cache[use_source_positions] = _visual_columns(
+                root_segment, use_source_positions, tab_width
+            )
+        columns = visual_cache[use_source_positions]
+
+    def code_end(code: RawSegment) -> tuple[int, int]:
+        """Return the preceding code's end in the chosen coordinate space."""
+        pm = code.pos_marker
+        assert pm
+        if use_source_positions:
+            line, pos = pm.templated_file.get_line_pos_of_char_pos(
+                pm.source_slice.stop, source=True
+            )
+        else:
+            line, pos = pm.working_loc_after(code.raw)
+        return line, columns[id(code)] if columns is not None else pos
+
     # Work out the current spacing before each.
     last_code: Optional[RawSegment] = None
     max_desired_line_pos = 0
@@ -609,14 +651,7 @@ def _determine_aligned_inline_spacing(
             # NOTE: We're asserting that there must have been
             # a last_code. Otherwise this won't work.
             if sibling.pos_marker and last_code:
-                if use_source_positions:
-                    end_pm = last_code.pos_marker.end_point_marker()
-                    loc = (
-                        _pos_line(end_pm, True),
-                        _pos_col(end_pm, True, tab_space_size, indent_unit),
-                    )
-                else:
-                    loc = last_code.pos_marker.working_loc_after(last_code.raw)
+                loc = code_end(last_code)
                 reflow_logger.debug(
                     "    loc for %s: %s from %s",
                     sibling,
@@ -629,7 +664,9 @@ def _determine_aligned_inline_spacing(
                 # its column is unrelated to where this sibling starts. Counting it
                 # inflates the target column and pads every other line to match.
                 # See https://github.com/sqlfluff/sqlfluff/issues/8256.
-                sibling_line = _pos_line(sibling.pos_marker, use_source_positions)
+                sibling_line, _ = _alignment_loc(
+                    sibling.pos_marker, use_source_positions
+                )
                 if loc[0] != sibling_line:
                     reflow_logger.debug(
                         "    Skipping %s: preceding code is on line %s, not %s.",
@@ -638,21 +675,7 @@ def _determine_aligned_inline_spacing(
                         sibling_line,
                     )
                     continue
-                # When using tabs, convert to visual column position
-                if (
-                    indent_unit == "tab"
-                    and not use_source_positions
-                    and last_code.pos_marker
-                ):
-                    # Get visual position after the last code segment
-                    # Use end_point_marker to get position after the segment
-                    end_pm = last_code.pos_marker.end_point_marker()
-                    visual_pos = end_pm.working_visual_column(tab_space_size)
-                    if visual_pos > max_desired_line_pos:
-                        max_desired_line_pos = visual_pos
-                else:
-                    if loc[1] > max_desired_line_pos:
-                        max_desired_line_pos = loc[1]
+                max_desired_line_pos = max(max_desired_line_pos, loc[1])
         if seg.is_code:
             last_code = seg
 
@@ -664,73 +687,35 @@ def _determine_aligned_inline_spacing(
     # This is more reliable than using last_code from the loop above, which may
     # refer to code segments from other lines or after the whitespace.
     code_before_ws: Optional[RawSegment] = None
-    if whitespace_seg.pos_marker:
-        ws_line = (
-            whitespace_seg.pos_marker.line_no
-            if use_source_positions
-            else whitespace_seg.pos_marker.working_line_no
-        )
-        ws_loc = (
-            (whitespace_seg.pos_marker.line_no, whitespace_seg.pos_marker.line_pos)
-            if use_source_positions
-            else whitespace_seg.pos_marker.working_loc
-        )
+    ws_loc = _alignment_loc(whitespace_seg.pos_marker, use_source_positions)
+    for seg in parent_segment.raw_segments:
+        if not seg.pos_marker:  # pragma: no cover
+            continue
+        seg_loc = _alignment_loc(seg.pos_marker, use_source_positions)
+        if seg_loc >= ws_loc:
+            break
+        if seg.is_code and seg_loc[0] == ws_loc[0]:
+            code_before_ws = seg
 
-        for seg in parent_segment.raw_segments:
-            if not seg.pos_marker:  # pragma: no cover
-                continue
-            seg_loc = (
-                (seg.pos_marker.line_no, seg.pos_marker.line_pos)
-                if use_source_positions
-                else seg.pos_marker.working_loc
-            )
-            if seg_loc >= ws_loc:
-                break
-            seg_line = (
-                seg.pos_marker.line_no
-                if use_source_positions
-                else seg.pos_marker.working_line_no
-            )
-            if seg.is_code and seg_line == ws_line:
-                code_before_ws = seg
-
-    # Calculate current position after the code segment before whitespace
-    if code_before_ws and code_before_ws.pos_marker:
-        if use_source_positions or indent_unit == "tab":
-            # For source positions or tabs, use _pos_col which handles visual columns
-            end_pm = code_before_ws.pos_marker.end_point_marker()
-            current_ws_pos = _pos_col(
-                end_pm, use_source_positions, tab_space_size, indent_unit
-            )
-        else:
-            # For working positions without tabs, use working_loc_after for accuracy
-            loc = code_before_ws.pos_marker.working_loc_after(code_before_ws.raw)
-            current_ws_pos = loc[1]
+    if columns is not None:
+        current_ws_pos = columns[id(code_before_ws or whitespace_seg)]
+    elif code_before_ws:
+        current_ws_pos = code_end(code_before_ws)[1]
     else:  # pragma: no cover
-        # Fallback: use whitespace position if no code_before_ws found
-        current_ws_pos = _pos_col(
-            whitespace_seg.pos_marker, use_source_positions, tab_space_size, indent_unit
-        )
+        current_ws_pos = ws_loc[1]
 
-    pad_width = max(1, 1 + max_desired_line_pos - current_ws_pos)
+    # Always leave a gap, even if the longest expression ends on a tab stop.
+    if tab_width:
+        target_column = (max_desired_line_pos // tab_width + 1) * tab_width
+    else:
+        target_column = max_desired_line_pos + 1
 
-    # When using tabs, calculate tabs needed to reach the target tab stop
-    if indent_unit == "tab":
-        # Find the target column: first tab stop >= (max_desired_line_pos + 1)
-        # The +1 ensures at least one space before the aligned element
-        target_column = ((max_desired_line_pos // tab_space_size) + 1) * tab_space_size
-
-        # Calculate how many tabs needed to reach target_column from current position
-        # Tabs move to tab stops (multiples of tab_space_size), not by fixed increments
-        tab_count = 0
-        pos = current_ws_pos
-        while pos < target_column:
-            # Move to next tab stop
-            pos = ((pos // tab_space_size) + 1) * tab_space_size
-            tab_count += 1
-
+    if indent_unit == "tab" and tab_width:
+        # Each tab advances one stop, even from a partial indent.
+        tab_count = max(0, target_column // tab_width - current_ws_pos // tab_width)
         desired_space = _construct_alignment_whitespace(tab_count, "tab")
     else:
+        pad_width = max(1, target_column - current_ws_pos)
         desired_space = _construct_alignment_whitespace(pad_width, "space")
 
     reflow_logger.debug(
@@ -767,7 +752,7 @@ def _extract_alignment_config(
     """
     assert ":" in constraint
     alignment_config = constraint.split(":")
-    assert alignment_config[0] == "align"
+    assert alignment_config[0] in ("align", "align_indent")
     seg_type = alignment_config[1]
     align_within = alignment_config[2] if len(alignment_config) > 2 else None
     align_scope = alignment_config[3] if len(alignment_config) > 3 else None
@@ -791,6 +776,7 @@ def handle_respace__inline_with_space(
     last_whitespace: RawSegment,
     indent_unit: str = "space",
     tab_space_size: int = 4,
+    visual_cache: Optional[VisualColumnCache] = None,
 ) -> tuple[list[RawSegment], list[LintResult]]:
     """Check inline spacing is the right size.
 
@@ -881,6 +867,8 @@ def handle_respace__inline_with_space(
                     align_space,
                     indent_unit,
                     tab_space_size,
+                    align_indent=post_constraint.startswith("align_indent:"),
+                    visual_cache=visual_cache,
                 )
                 align_seg_type = seg_type
         else:

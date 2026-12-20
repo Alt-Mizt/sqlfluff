@@ -25,6 +25,7 @@ from sqlfluff.utils.reflow.reindent import (
     lint_indent_points,
     lint_line_length,
 )
+from sqlfluff.utils.reflow.respace import VisualColumnCache
 
 # We're in the utils module, but users will expect reflow
 # logs to appear in the context of rules. Hence it's a subset
@@ -579,6 +580,7 @@ class ReflowSequence:
         # filtered-out point discards its changes.
         lint_results = list(self.get_results())
         mutate_in_place = filter == "all"
+        visual_cache: VisualColumnCache = {}
         new_elements: ReflowSequenceType = []
         for point, pre, post in self._iter_points_with_constraints():
             # We filter on the elements POST RESPACE. This is to allow
@@ -592,6 +594,7 @@ class ReflowSequence:
                 indent_unit=self.reflow_config.indent_unit,
                 tab_space_size=self.reflow_config.tab_space_size,
                 mutate_results=mutate_in_place,
+                visual_cache=visual_cache,
             )
             # If filter has been set, optionally unset the returned values.
             if filter != "all" and (

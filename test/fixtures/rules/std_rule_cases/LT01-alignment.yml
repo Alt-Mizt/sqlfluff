@@ -43,6 +43,51 @@ test_excess_space_with_align_alias:
           align_within: select_clause
           align_scope: bracketed
 
+test_align_indent_alias:
+  # A leading tab counts as four columns even when padding with spaces.
+  pass_str: "SELECT\n\tabc AS x,\n    a   AS y\n"
+  fail_str: |
+    SELECT
+        a.some_column AS x,
+        a.three_sp_column AS y
+    FROM tablename   AS a
+  fix_str: |
+    SELECT
+        a.some_column       AS x,
+        a.three_sp_column   AS y
+    FROM tablename AS a
+  configs:
+    core:
+      dialect: tsql
+    layout:
+      type:
+        alias_expression:
+          spacing_before: align_indent
+          align_within: select_clause
+          align_scope: bracketed
+
+test_align_indent_alias_at_stop:
+  # The first expression ends at a stop, so both aliases need the next one.
+  fail_str: |
+    SELECT
+       abc AS x,
+       (
+          SELECT long_column AS inner_col
+       ) AS y
+  fix_str: |
+    SELECT
+       abc   AS x,
+       (
+          SELECT long_column AS inner_col
+       )     AS y
+  configs:
+    indentation:
+      tab_space_size: 3
+    layout:
+      type:
+        alias_expression:
+          spacing_before: align_indent:alias_expression:select_clause:bracketed
+
 test_missing_keyword_with_align_alias:
   fail_str: |
         SELECT

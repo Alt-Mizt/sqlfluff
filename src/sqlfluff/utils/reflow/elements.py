@@ -23,6 +23,7 @@ from sqlfluff.utils.reflow.depthmap import DepthInfo
 
 # Respace Algorithms
 from sqlfluff.utils.reflow.respace import (
+    VisualColumnCache,
     determine_constraints,
     handle_respace__inline_with_space,
     handle_respace__inline_without_space,
@@ -828,6 +829,7 @@ class ReflowPoint(ReflowElement):
         indent_unit: str = "space",
         tab_space_size: int = 4,
         mutate_results: bool = False,
+        visual_cache: Optional[VisualColumnCache] = None,
     ) -> tuple[list[LintResult], "ReflowPoint"]:
         """Internal respace implementation with optional in-place result updates."""
         pre_constraint, post_constraint, strip_newlines = determine_constraints(
@@ -960,6 +962,7 @@ class ReflowPoint(ReflowElement):
                 last_whitespace,
                 indent_unit,
                 tab_space_size,
+                visual_cache,
             )
             if results:
                 new_results.extend(results)

@@ -20,6 +20,22 @@ def _lint(sql, enabled, layout=""):
     return [v.to_dict() for v in result.get_violations()], result.fix_string()[0]
 
 
+def _lint_native(sql, layout):
+    """Check that each reflow pass ran natively, without Python fallback."""
+    native = sqlfluffrs.reflow_respace
+    calls = []
+
+    def checked_respace(*args):
+        result = native(*args)
+        calls.append(result)
+        return result
+
+    with mock.patch("sqlfluffrs.reflow_respace", side_effect=checked_respace):
+        output = _lint(sql, True, layout)
+    assert calls and all(result is not None for result in calls)
+    return output
+
+
 @pytest.mark.skipif(not _HAS_RUST_PARSER, reason="Rust parser not available")
 def test_lt01_rust_dispatch_and_fallback():
     """Rust runs only when enabled and a declined result falls back to Python."""
@@ -58,7 +74,8 @@ def test_lt01_rust_parity(sql, layout):
 @pytest.mark.skipif(not _HAS_RUST_PARSER, reason="Rust parser not available")
 @pytest.mark.parametrize("space", ["source", "templated", "auto"])
 @pytest.mark.parametrize("indent_unit", ["space", "tab"])
-def test_lt01_rust_alignment_groups(space, indent_unit):
+@pytest.mark.parametrize("spacing_before", ["align", "align_indent"])
+def test_lt01_rust_alignment_groups(space, indent_unit, spacing_before):
     """Multiple columns, nested scopes and template coordinates retain parity."""
     sql = (
         "select\n"
@@ -70,22 +87,72 @@ def test_lt01_rust_alignment_groups(space, indent_unit):
     )
     layout = (
         "[sqlfluff:layout:type:alias_expression]\n"
-        "spacing_before=align\nalign_within=select_clause\n"
+        f"spacing_before={spacing_before}\nalign_within=select_clause\n"
         f"align_scope=bracketed\nalignment_coordinate_space={space}\n"
         f"[sqlfluff:indentation]\nindent_unit={indent_unit}\ntab_space_size=4\n"
     )
     expected = _lint(sql, False, layout)
-    native = sqlfluffrs.reflow_respace
-    calls = []
+    assert _lint_native(sql, layout) == expected
+    if spacing_before == "align_indent":
+        fixed = expected[1]
+        assert _lint(fixed, False, layout) == ([], fixed)
+        assert _lint_native(fixed, layout) == ([], fixed)
 
-    def checked_respace(*args):
-        result = native(*args)
-        calls.append(result)
-        return result
 
-    with mock.patch("sqlfluffrs.reflow_respace", side_effect=checked_respace):
-        assert _lint(sql, True, layout) == expected
-    assert calls and all(result is not None for result in calls)
+@pytest.mark.skipif(not _HAS_RUST_PARSER, reason="Rust parser not available")
+@pytest.mark.parametrize(
+    "sql,coordinate,expected",
+    [
+        (
+            "select\n    a+bc as x,\n    z as y\nfrom t\n",
+            "auto",
+            "select\n    a + bc  as x,\n    z       as y\nfrom t\n",
+        ),
+        # The inserted gap shares a source offset with the end of the bracket.
+        (
+            "select\n    abs( b )as x,\n    d as y\nfrom t\n",
+            "source",
+            "select\n    abs(b)  as x,\n    d       as y\nfrom t\n",
+        ),
+    ],
+)
+def test_lt01_rust_align_indent_after_inline_fixes(sql, coordinate, expected):
+    """Both aliases reach offset 12 in one fix, including earlier inline edits."""
+    _check_alignment(sql, expected, coordinate, "align_indent", "space")
+
+
+@pytest.mark.skipif(not _HAS_RUST_PARSER, reason="Rust parser not available")
+@pytest.mark.parametrize("coordinate", ["auto", "source"])
+@pytest.mark.parametrize(
+    "expression,spacing,unit,pad_x,pad_y",
+    [
+        ("a{#yo#}b", "align_indent", "space", " " * 4, " " * 11),
+        ("a{#yo#}b", "align", "tab", "\t", "\t" * 3),
+        ("a{#text#}{{ 'b' }}", "align_indent", "space", " " * 2, " " * 19),
+        ("a{#text#}{{ 'b' }}", "align", "tab", "\t", "\t" * 5),
+    ],
+)
+def test_lt01_rust_alignment_overlapping_source(
+    coordinate, expression, spacing, unit, pad_x, pad_y
+):
+    """A placeholder inside an identifier counts once, including its prefix."""
+    sql = f"select\n    {expression} as x,\n    b as y\nfrom t"
+    expected = f"select\n    {expression}{pad_x}as x,\n    b{pad_y}as y\nfrom t"
+    _check_alignment(sql, expected, coordinate, spacing, unit)
+
+
+def _check_alignment(sql, expected, coordinate, spacing, unit):
+    layout = (
+        "[sqlfluff:layout:type:alias_expression]\n"
+        f"spacing_before={spacing}\nalign_within=select_clause\n"
+        f"align_scope=bracketed\nalignment_coordinate_space={coordinate}\n"
+        f"[sqlfluff:indentation]\nindent_unit={unit}\ntab_space_size=4\n"
+    )
+    violations, fixed = _lint(sql, False, layout)
+    assert _lint_native(sql, layout) == (violations, fixed)
+    assert fixed == expected
+    assert _lint(fixed, False, layout) == ([], fixed)
+    assert _lint_native(fixed, layout) == ([], fixed)
 
 
 @pytest.mark.skipif(not _HAS_RUST_PARSER, reason="Rust parser not available")

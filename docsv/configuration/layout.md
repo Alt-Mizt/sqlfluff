@@ -177,6 +177,28 @@ SELECT
 FROM foo       AS bar;          -- and the FROM alias.
 ```
 
+### Aligning to indentation stops
+
+With space indentation, `spacing_before = align` leaves one space after
+the longest expression. To line up aliases at the next indentation stop,
+set `spacing_before = align_indent` in the `select_clause` / `bracketed` alias configuration above.
+The same `align_within` and `align_scope` settings apply.
+
+In this example, the indentation and `a.three_sp_column` take up 21
+characters. With `tab_space_size = 4`, SQLFluff adds three spaces
+after that expression so both `AS` keywords start in column 25.
+
+```sql
+SELECT
+    a.some_column       AS x,
+    a.three_sp_column   AS y
+FROM tablename AS a
+```
+
+If the longest expression ends exactly on a stop, SQLFluff advances to
+the next one to leave a gap. With `indent_unit = tab`, both settings
+already use tab stops.
+
 ### Aligning column definitions in CREATE TABLE
 
 The same mechanism can align column definitions in a `CREATE TABLE`
@@ -931,6 +953,9 @@ available:
     by the spacing found in a qualified identifier like
     `my_schema.my_table` which uses `touch:inline` or other clauses
     where we want to force some elements to be on the same line.
+
+  * Use `align` or `align_indent` with `spacing_before` to
+    [align elements across lines](#aligned-elements).
 
   * `any` accepts the existing spacing on the same line, including no space.
     Use it with `spacing_before` or `spacing_after` for the gap next to an

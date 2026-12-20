@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use sqlfluffrs_parser::{Arena, NodeId};
 
@@ -165,7 +164,6 @@ fn determine_constraints<'a>(
 }
 
 type Location = (usize, usize);
-type VisualColumns = HashMap<(*const (), bool), Vec<usize>>;
 
 fn alignment_loc(arena: &Arena, id: NodeId, source: bool) -> Option<Location> {
     let pm = arena.pos_marker_ref(id)?;
@@ -176,52 +174,96 @@ fn alignment_loc(arena: &Arena, id: NodeId, source: bool) -> Option<Location> {
     })
 }
 
-fn alignment_visual_column(
-    arena: &Arena,
-    id: NodeId,
-    source: bool,
-    tab: usize,
-    end: bool,
-    visual_columns: &mut VisualColumns,
-) -> Option<usize> {
-    let pm = arena.pos_marker_ref(id)?;
-    let file = &pm.templated_file;
-    let (text, slice) = if source {
-        (&file.source_str, &pm.source_slice)
-    } else {
-        (&file.templated_str, &pm.templated_slice)
-    };
-    let columns = visual_columns
-        .entry((Arc::as_ptr(file).cast(), source))
-        .or_insert_with(|| {
-            let mut columns = Vec::with_capacity(text.len() + 1);
-            let mut col = 0;
-            columns.push(col);
-            for c in text.chars() {
-                col = match c {
-                    '\n' => 0,
-                    '\t' => (col / tab + 1) * tab,
-                    _ => col + 1,
-                };
-                columns.push(col);
-            }
-            columns
-        });
-    let offset = if end { slice.stop } else { slice.start };
-    columns.get(offset).or_else(|| columns.last()).copied()
+fn next_tab_stop(col: usize, tab: usize) -> Option<usize> {
+    col.checked_add(tab - col % tab)
 }
 
-fn alignment_col(
+fn advance_column(col: usize, c: char, tab: usize) -> Option<usize> {
+    match c {
+        '\n' => Some(0),
+        '\t' => next_tab_stop(col, tab),
+        _ => col.checked_add(1),
+    }
+}
+
+/// Cache the end of each code token and the start of each whitespace. The
+/// working leaves include edits that aren't in the original file slices.
+fn visual_columns(
     arena: &Arena,
-    id: NodeId,
+    seq: &ReflowSequence,
     source: bool,
-    tab: Option<usize>,
-    visual_columns: &mut VisualColumns,
-) -> Option<usize> {
-    Some(match tab {
-        Some(tab) => alignment_visual_column(arena, id, source, tab, false, visual_columns)?,
-        None => alignment_loc(arena, id, source)?.1,
-    })
+    tab: usize,
+) -> Option<Vec<usize>> {
+    let mut columns = vec![0; arena.len()];
+    let mut col = 0;
+    let file = &arena.pos_marker_ref(arena.root())?.templated_file;
+    // Walk the source and its literal flags together. This avoids searching
+    // all the template slices for each leaf.
+    let mut chars = file.raw_sliced.iter().flat_map(|slice| {
+        let literal = slice.slice_type == "literal";
+        slice.raw.chars().map(move |c| (c, literal))
+    });
+    let mut source_stop = 0;
+    let mut source_ends = if source {
+        vec![0; file.source_str.len() + 1]
+    } else {
+        Vec::new()
+    };
+    for (idx, &(id, _)) in seq.depth_map.iter().enumerate() {
+        let raw = arena.leaf_raw(id);
+        let before = col;
+        let raw_end = || {
+            raw.chars()
+                .try_fold(before, |col, c| advance_column(col, c, tab))
+        };
+        if source {
+            let slice = &arena.pos_marker_ref(id)?.source_slice;
+            if slice.start < source_stop && slice.stop <= source_stop {
+                // Several tokens or loop iterations can share a source span.
+                let offset = if arena.is_code(id) {
+                    slice.stop
+                } else {
+                    slice.start
+                };
+                columns[id.index()] = *source_ends.get(offset)?;
+                continue;
+            }
+            // A placeholder can precede the token containing it (a{#...#}b).
+            // Preserve the token's prefix when skipping deleted text.
+            let mut start = slice.start;
+            if raw.is_empty() && start > source_stop {
+                if let Some(&(next, _)) = seq.depth_map[idx + 1..]
+                    .iter()
+                    .find(|(next, _)| !arena.leaf_raw(*next).is_empty())
+                {
+                    start = start.min(arena.pos_marker_ref(next)?.source_slice.start);
+                }
+            }
+            for _ in source_stop..start {
+                chars.next()?;
+            }
+            // A literal suffix of an overlapping token isn't the whole token.
+            let mut literal = slice.start >= source_stop;
+            for i in source_stop.max(start)..slice.stop {
+                let (c, is_literal) = chars.next()?;
+                literal &= is_literal;
+                col = advance_column(col, c, tab)?;
+                source_ends[i + 1] = col;
+            }
+            if literal && !raw.is_empty() {
+                col = raw_end()?;
+            }
+            // An insertion doesn't move the preceding token's source boundary.
+            source_stop = slice.stop;
+            if !slice.is_empty() {
+                source_ends[source_stop] = col;
+            }
+        } else {
+            col = raw_end()?;
+        }
+        columns[id.index()] = if arena.is_code(id) { col } else { before };
+    }
+    Some(columns)
 }
 
 fn alignment_end(arena: &Arena, id: NodeId, source: bool) -> Option<Location> {
@@ -235,6 +277,7 @@ fn alignment_end(arena: &Arena, id: NodeId, source: bool) -> Option<Location> {
 }
 
 struct AlignmentGroup {
+    tab: Option<usize>,
     positions: HashMap<Location, usize>,
     counts: Vec<usize>,
     maxima: Vec<Option<usize>>,
@@ -251,15 +294,23 @@ impl AlignmentGroup {
         raws: &[NodeId],
         source: bool,
         tab: Option<usize>,
-        visual_columns: &mut VisualColumns,
+        seq: &ReflowSequence,
+        cached: &mut Option<Vec<usize>>,
     ) -> Option<Self> {
         let mut by_line: HashMap<usize, Vec<(usize, NodeId)>> = HashMap::new();
         for &sibling in siblings {
-            let line = alignment_loc(arena, sibling, source)?.0;
-            let col = alignment_col(arena, sibling, source, tab, visual_columns)?;
+            // Tab expansion preserves column order and equality within a line.
+            let (line, col) = alignment_loc(arena, sibling, source)?;
             by_line.entry(line).or_default().push((col, sibling));
         }
 
+        // Only siblings on different lines can share an alignment column.
+        if let Some(tab) = tab {
+            if by_line.len() > 1 && cached.is_none() {
+                *cached = Some(visual_columns(arena, seq, source, tab)?);
+            }
+        }
+        let columns = tab.and(cached.as_deref());
         let mut positions = HashMap::new();
         let mut counts = Vec::new();
         let mut by_working: HashMap<Location, Vec<(usize, usize)>> = HashMap::new();
@@ -295,17 +346,7 @@ impl AlignmentGroup {
                             if end.0 != line {
                                 return Some(previous);
                             }
-                            let col = match tab {
-                                Some(tab) => alignment_visual_column(
-                                    arena,
-                                    code,
-                                    source,
-                                    tab,
-                                    true,
-                                    visual_columns,
-                                )?,
-                                None => end.1,
-                            };
+                            let col = columns.map_or(end.1, |cols| cols[code.index()]);
                             Some(previous.max(col))
                         })();
                     }
@@ -326,6 +367,7 @@ impl AlignmentGroup {
             }
         }
         Some(Self {
+            tab,
             positions,
             counts,
             maxima,
@@ -340,13 +382,11 @@ impl AlignmentGroup {
         ws: NodeId,
         next: NodeId,
         source: bool,
-        tab: Option<usize>,
-        visual_columns: &mut VisualColumns,
+        use_tabs: bool,
+        columns: Option<&[usize]>,
     ) -> Option<String> {
-        let next_loc = (
-            alignment_loc(arena, next, source)?.0,
-            alignment_col(arena, next, source, tab, visual_columns)?,
-        );
+        let tab = self.tab;
+        let next_loc = alignment_loc(arena, next, source)?;
         let Some(&index) = self.positions.get(&next_loc) else {
             return Some(" ".to_string());
         };
@@ -360,20 +400,19 @@ impl AlignmentGroup {
             let end = codes.partition_point(|(idx, _)| *idx < limit);
             end.checked_sub(1).map(|i| codes[i].1)
         });
-        let current = match (code_before, tab) {
-            (Some(code), Some(tab)) => {
-                alignment_visual_column(arena, code, source, tab, true, visual_columns)?
-            }
+        let current = match (code_before, columns) {
+            (_, Some(cols)) => cols[code_before.unwrap_or(ws).index()],
             (Some(code), None) => alignment_end(arena, code, source)?.1,
-            (None, _) => alignment_col(arena, ws, source, tab, visual_columns)?,
+            (None, None) => ws_loc.1,
         };
         if let Some(tab) = tab {
-            let target = (max_pos / tab + 1) * tab;
-            let (mut at, mut tabs) = (current, 0);
-            while at < target {
-                at = (at / tab + 1) * tab;
-                tabs += 1;
+            let target = next_tab_stop(max_pos, tab)?;
+            if !use_tabs {
+                // A Rust string cannot hold more than isize::MAX bytes.
+                isize::try_from(target).ok()?;
+                return Some(" ".repeat(target.saturating_sub(current).max(1)));
             }
+            let tabs = (target / tab).saturating_sub(current / tab);
             return Some("\t".repeat(tabs));
         }
         let pad = (1 + max_pos as i64 - current as i64).max(1);
@@ -418,10 +457,11 @@ impl AlignmentContext {
     }
 }
 
-#[derive(Default)]
-struct AlignmentCache {
+struct AlignmentCache<'a> {
+    seq: &'a ReflowSequence,
     contexts: HashMap<NodeId, HashMap<String, AlignmentContext>>,
-    visual_columns: VisualColumns,
+    source_columns: Option<Vec<usize>>,
+    working_columns: Option<Vec<usize>>,
 }
 
 /// `_determine_aligned_inline_spacing`, sharing group work within one respace.
@@ -430,10 +470,16 @@ fn aligned_spacing(
     ws: NodeId,
     next: NodeId,
     constraint: &str,
-    tab: Option<usize>,
-    cache: &mut AlignmentCache,
+    config: &ReflowConfig,
+    cache: &mut AlignmentCache<'_>,
 ) -> Option<String> {
-    let mut parts = constraint.split(':').skip(1);
+    let mut parts = constraint.split(':');
+    let mode = parts.next()?;
+    // Both modes use visual tab stops when indenting with tabs. With spaces,
+    // only align_indent rounds the target up to the next stop.
+    let use_tabs = config.indent_unit == "tab";
+    let tab = ((use_tabs || mode == "align_indent") && config.tab_space_size > 0)
+        .then_some(config.tab_space_size);
     let seg_type = parts.next()?;
     let (within, scope, space) = (parts.next(), parts.next(), parts.next());
 
@@ -465,12 +511,12 @@ fn aligned_spacing(
         Some("templated") => false,
         _ => context.has_templated || !next_pos.is_literal(),
     };
-    let group = if source {
-        &mut context.source
+    let (group, cached) = if source {
+        (&mut context.source, &mut cache.source_columns)
     } else {
-        &mut context.templated
+        (&mut context.templated, &mut cache.working_columns)
     };
-    group
+    let group = group
         .get_or_insert_with(|| {
             AlignmentGroup::new(
                 arena,
@@ -478,11 +524,13 @@ fn aligned_spacing(
                 &context.raws,
                 source,
                 tab,
-                &mut cache.visual_columns,
+                cache.seq,
+                cached,
             )
         })
-        .as_ref()?
-        .spacing(arena, ws, next, source, tab, &mut cache.visual_columns)
+        .as_ref()?;
+    let columns = tab.and(cached.as_deref());
+    group.spacing(arena, ws, next, source, use_tabs, columns)
 }
 
 fn delete(seg: NodeId, description: &str) -> ReflowLintResult {
@@ -501,8 +549,8 @@ fn respace_point(
     point: &ReflowPoint,
     prev: Option<&ReflowBlock>,
     next: Option<&ReflowBlock>,
-    tab: Option<usize>,
-    alignment_cache: &mut AlignmentCache,
+    config: &ReflowConfig,
+    alignment_cache: &mut AlignmentCache<'_>,
     results: &mut Vec<ReflowLintResult>,
 ) -> Option<()> {
     let (pre, post, strip) = determine_constraints(arena, prev, next, false)?;
@@ -595,7 +643,7 @@ fn respace_point(
         }
         let raw = arena.raw_cow(ws);
         if let (true, Some(n)) = (post.starts_with("align"), next) {
-            let desired = aligned_spacing(arena, ws, n.segment, post, tab, alignment_cache)?;
+            let desired = aligned_spacing(arena, ws, n.segment, post, config, alignment_cache)?;
             if raw.as_ref() != desired {
                 let seg_type = post.split(':').nth(1).unwrap_or("");
                 results.push(single_fix(
@@ -685,11 +733,13 @@ pub(crate) fn respace(
     config: &ReflowConfig,
     seq: &ReflowSequence,
 ) -> Option<Vec<ReflowLintResult>> {
-    // The tab size, when indenting (and so aligning) with tabs.
-    let tab =
-        (config.indent_unit == "tab" && config.tab_space_size > 0).then_some(config.tab_space_size);
     let mut results = Vec::new();
-    let mut alignment_cache = AlignmentCache::default();
+    let mut alignment_cache = AlignmentCache {
+        seq,
+        contexts: HashMap::new(),
+        source_columns: None,
+        working_columns: None,
+    };
     for (idx, elem) in seq.elements.iter().enumerate() {
         if let ReflowElement::Point(point) = elem {
             let prev = if idx > 0 { seq.block(idx - 1) } else { None };
@@ -698,11 +748,24 @@ pub(crate) fn respace(
                 point,
                 prev,
                 seq.block(idx + 1),
-                tab,
+                config,
                 &mut alignment_cache,
                 &mut results,
             )?;
         }
     }
     Some(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_stops_decline_overflow() {
+        let tab = usize::MAX / 2 + 1;
+        assert_eq!(advance_column(0, '\t', tab), Some(tab));
+        assert_eq!(advance_column(tab, '\t', tab), None);
+        assert_eq!(next_tab_stop(usize::MAX, 1), None);
+    }
 }

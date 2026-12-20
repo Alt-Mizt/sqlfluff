@@ -93,6 +93,26 @@ def test_reflow__respace_does_not_strip_newline_before_comment():
     assert new_seq.get_raw() == sql
 
 
+def test_reflow__respace_point_source_alignment():
+    """Count a template rendering several tokens once, without a sequence cache."""
+    config = FluffConfig.from_string(
+        "[sqlfluff]\ndialect=ansi\n"
+        "[sqlfluff:layout:type:alias_expression]\n"
+        "spacing_before=align_indent\nalign_within=select_clause\n"
+        "align_scope=bracketed\nalignment_coordinate_space=source\n"
+    )
+    root = parse_ansi_string(
+        "select\n    {{ 'a + b' }} as x,\n    c as y\nfrom t", config
+    )
+    seq = ReflowSequence.from_root(root, config=config)
+    padding = []
+    for point, prev, following in seq._iter_points_with_constraints():
+        if following and following.raw == "as":
+            _, fixed = point.respace_point(prev, following, root, lint_results=[])
+            padding.append(fixed.raw)
+    assert padding == [" " * 3, " " * 15]
+
+
 def test_reflow__respace_align_ignores_predecessor_on_another_line():
     """Aligning must ignore a preceding code segment from an earlier line.
 

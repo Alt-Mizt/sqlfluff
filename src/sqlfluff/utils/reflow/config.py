@@ -103,11 +103,12 @@ class ReflowConfig:
         config_types = set(config_dict.keys())
         # Copy, so that the caller's dict (often shared config) isn't changed.
         config_dict = {seg_type: dict(cfg) for seg_type, cfg in config_dict.items()}
-        # Enrich any of the "align" keys with what they're aligning with.
+        # Enrich alignment constraints with what they're aligning with.
         for seg_type in config_dict:
             for key in ("spacing_before", "spacing_after"):
-                if config_dict[seg_type].get(key, None) == "align":
-                    new_key = "align:" + seg_type
+                spacing = config_dict[seg_type].get(key)
+                if spacing in ("align", "align_indent"):
+                    new_key = f"{spacing}:{seg_type}"
                     # Is there a limiter or boundary?
                     # NOTE: A `boundary` is only applicable if `within` is present.
                     if config_dict[seg_type].get("align_within", None):
